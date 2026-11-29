@@ -879,6 +879,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		FloorBlocked:             p.creditFloor > 0 && e.exactCredits() < float64(p.creditFloor),
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
 		Realm:                    e.a.Realm(),
+		Domain:                   e.a.Domain,
 		Enterprise:               e.a.IsEnterprise(),
 		APIKey:                   e.a.IsAPIKey(),
 		Nickname:                 e.a.Nickname,
