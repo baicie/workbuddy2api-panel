@@ -31,13 +31,22 @@ expect() {
 }
 
 echo "== fork 独有字段 =="
+# 这几项两条线都有（都从同一个 cherry-pick 来的），丢哪个都是回归。
 expect "FloorBlocked 字段"        1 internal/pool/entry.go          "FloorBlocked bool"
 expect "FloorBlocked 赋值"        1 internal/pool/state.go          "FloorBlocked"
 expect "floor_blocked 前端标记"   1 internal/panel/app.js           "floor_blocked"
-expect "credEpoch"                1 internal/auth/auth.go           "credEpoch"
-expect "AuthFault"                1 internal/pool/state.go          "AuthFault"
-expect "NeedsRelogin"             1 internal/pool/entry.go          "NeedsRelogin bool"
-expect "DisabledCause"            1 internal/pool/entry.go          "disabledCause"
+
+# 以下只在 dev 线存在：main 从上游镜像同步而来，本来就没有这些 fork 改造，
+# 在 main 上要求它们等于误报。dev 才是长期开发线，上游同步也发生在这里。
+branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+if [ "$branch" = "dev" ]; then
+  expect "credEpoch"              1 internal/auth/auth.go           "credEpoch"
+  expect "AuthFault"              1 internal/pool/state.go          "AuthFault"
+  expect "NeedsRelogin"           1 internal/pool/entry.go          "NeedsRelogin bool"
+  expect "DisabledCause"          1 internal/pool/entry.go          "disabledCause"
+else
+  note "credEpoch / AuthFault / NeedsRelogin / DisabledCause" "跳过（仅 dev 线有）"
+fi
 
 echo "== 部署配置 =="
 # 只绑回环会让同机 new-api（容器内）连不上，只绑 bridge 会让端口暴露公网。
