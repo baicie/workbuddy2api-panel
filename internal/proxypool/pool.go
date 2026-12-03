@@ -50,7 +50,10 @@ type Settings struct {
 }
 
 func DefaultSettings() Settings {
-	return Settings{"https://www.workbuddy.cn/", 60, 10, 3, 2}
+	// timeout 30s：hub#63 同款教训——探测预算必须大于资源最坏情况，否则测出来的是
+	// 「我们没耐心」而不是「节点坏了」。默认 10s 对跨境 TLS 握手 + TTFB 太紧，
+	// 慢节点会因探测超时连续 3 次被误判 unhealthy 出轮转。
+	return Settings{"https://www.workbuddy.cn/", 60, 30, 3, 2}
 }
 
 func (s Settings) validate() error {
@@ -638,7 +641,23 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 		}
 	}
 	if count == 0 {
-		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: "no healthy proxy available"}
+		// 说清是哪种「没有可用」：全禁用 / 全部被判不健康 / 还没探过。此前只有一句
+		// no healthy proxy available，运维只能去猜线路是不是坏了（issue #317）。
+		var disabled, unhealthy, unknown int
+		for _, n := range m.data.Nodes {
+			switch {
+			case !n.Enabled:
+				disabled++
+			case m.health[n.ID].status == "healthy":
+			case m.health[n.ID].status == "unhealthy":
+				unhealthy++
+			default:
+				unknown++
+			}
+		}
+		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: fmt.Sprintf(
+			"no healthy proxy available (%d node(s): %d unhealthy, %d disabled, %d not probed yet)",
+			len(m.data.Nodes), unhealthy, disabled, unknown)}
 	}
 	return selected, true, nil
 }
