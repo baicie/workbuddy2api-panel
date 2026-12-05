@@ -110,6 +110,23 @@ func (s *Scheduler) noteAuthHeal(uid string) {
 	s.authHealAt[uid] = time.Now()
 }
 
+// ClearAuthHeal 清掉账号的「401 求证」退避记录。
+//
+// 重新登录成功后调用：退避窗口的作用是防止降级 token 每轮都轮换 RT，而新授权
+// 已经把 RT 换成全新的、且尚未被证明是降级 token——若继续沿用旧窗口，重登后的
+// 第一次余额探测会白白被跳过（最长 30 分钟），运维看到的现象是「刚重登完余额
+// 还是旧的/还是 401」，误以为重登没生效。
+//
+// 无副作用且幂等：uid 不带记录时为空操作。并发安全（与 allowAuthHeal 同锁）。
+func (s *Scheduler) ClearAuthHeal(uid string) {
+	if s == nil {
+		return
+	}
+	s.authHealMu.Lock()
+	defer s.authHealMu.Unlock()
+	delete(s.authHealAt, uid)
+}
+
 // logAuthSkipOnce 同一退避窗口只允许打印一条「跳过 refresh」，避免每轮余额探测刷屏。
 func (s *Scheduler) logAuthSkipOnce(uid string) bool {
 	s.authHealMu.Lock()
