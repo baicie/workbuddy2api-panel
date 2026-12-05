@@ -71,4 +71,25 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Security.IPBlacklist == nil {
 		t.Error("security.ip_blacklist 示例应存在（空数组即可）")
 	}
+	// session_sticky.history_depth / max_messages（#321 / PR #322）：两个旋钮都会改变
+	// 会话粘性的行为（候选深度、超长不钉），示例里必须看得见默认值。
+	if c.SessionSticky.HistoryDepth != 3 || c.SessionSticky.MaxMessages != 0 {
+		t.Errorf("session_sticky 示例应为 history_depth=3 / max_messages=0: %+v", c.SessionSticky)
+	}
+	// conn_pool_*（PR #324）与 quota_scan_*（PR #327）：都是新增对外旋钮，
+	// 一个改连接层身份隔离，一个是真计费的主动扫描，示例里必须看得见默认值。
+	if c.Upstream.ConnPoolPerCredential == nil || !*c.Upstream.ConnPoolPerCredential {
+		t.Error("upstream.conn_pool_per_credential 示例应为 true（身份隔离默认开）")
+	}
+	if c.Upstream.ConnPoolMaxIdentities != 512 || c.Upstream.ConnPoolIdleSeconds != 300 {
+		t.Errorf("upstream.conn_pool_* 示例应为 512 / 300: %d / %d",
+			c.Upstream.ConnPoolMaxIdentities, c.Upstream.ConnPoolIdleSeconds)
+	}
+	if c.Pool.QuotaScanEnabled {
+		t.Error("pool.quota_scan_enabled 示例应为 false（真计费，必须显式 opt-in）")
+	}
+	if c.Pool.QuotaScanIntervalMinutes != 360 || c.Pool.QuotaScanBatch != 4 || c.Pool.QuotaScanMaxFails != 3 {
+		t.Errorf("pool.quota_scan_* 示例应为 360 / 4 / 3: %d / %d / %d",
+			c.Pool.QuotaScanIntervalMinutes, c.Pool.QuotaScanBatch, c.Pool.QuotaScanMaxFails)
+	}
 }
