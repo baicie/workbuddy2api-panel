@@ -451,6 +451,15 @@ type Config struct {
 		// （别名不能绕过黑名单）。响应/日志/账本按实际生效模型名口径。
 		// 面板保存后经 livecfg 热生效，无需重启。
 		Aliases []string `json:"aliases"`
+		// BareRealm 裸名域偏好（issue #320）："" / "cn" = 裸名固定走 cn 域（现状，
+		// 默认值零变化）；"global" = global 有健康号**且**该域目录里确有这个模型
+		// 才走 global，否则回 cn；"auto" = 两域目录都已知时按「可接号数」取多，
+		// 平手回 cn。目录未知（未探测/探测失败）的域不参与选择，一律退回 cn——
+		// 宁可回到现状，也不把裸名打到没有这个模型的域上（上游回请求级 4xx，
+		// 换号也没用）。只作用于 chat 主路径（/v1/chat/completions、/v1/messages、
+		// /v1/responses 三协议共用同一入口）；显式 cn: / global: 前缀与别名目标
+		// 永远不被改写。面板保存后经 livecfg 热生效，无需重启。
+		BareRealm string `json:"bare_realm"`
 	} `json:"models"`
 
 	// Security 入站访问控制（issue #244）。
@@ -812,8 +821,20 @@ func migrateAuthFiles(src, dst string) authMigration {
 
 // migrateLegacyAuths 兼容程序目录 ./auths、%APPDATA%\auths 以及
 // %APPDATA%\workbuddy2api\auths 三个旧位置。
+//
+// 只跑一次（issue #336）：旧目录里的原件按设计保留，所以「看目标不存在就拷」这个
+// 判据会让面板里删掉的号在下次启动被旧目录里那份重新拷回来——用户看到的是
+// 「移除的账号过一会自己复活」。迁移的语义是「升级时搬一次家」，不是「每次启动都
+// 拿旧目录补齐」，因此成功后落一个标记，之后一律跳过。
 func migrateLegacyAuths(dst string) authMigration {
 	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" {
+		return authMigration{}
+	}
+	if dst == "" {
+		return authMigration{}
+	}
+	marker := filepath.Join(dst, legacyMigrationMarker)
+	if _, err := os.Stat(marker); err == nil {
 		return authMigration{}
 	}
 	var total authMigration
@@ -822,8 +843,21 @@ func migrateLegacyAuths(dst string) authMigration {
 		total.found += r.found
 		total.failed += r.failed
 	}
+	// 有文件没迁成就先不落标记：下次启动还要再试（迁移失败时 applyAuthDirDefault
+	// 本来也会保持旧目录，两者口径一致）。
+	if total.failed == 0 {
+		if err := os.MkdirAll(dst, 0o700); err == nil {
+			if err := safefile.Write(marker, []byte("legacy auths migrated; delete this file to re-run migration\n"), 0o600); err != nil {
+				log.Printf("WARN: 写迁移标记 %s 失败: %v（下次启动会再迁移一次）", marker, err)
+			}
+		}
+	}
 	return total
 }
+
+// legacyMigrationMarker 迁移完成标记文件名（落在新账号目录里，不匹配 workbuddy*.json，
+// 不会被当成账号文件）。要重新迁移时删掉它即可。
+const legacyMigrationMarker = ".legacy-auths-migrated"
 
 // applyAuthDirDefault 把旧默认目录升级到 %APPDATA%\workbuddy2api。
 // 显式配置或 WB2A_AUTH_DIR 覆盖的值一律不动。迁移失败时保持原 AuthDir，
@@ -1307,6 +1341,13 @@ func (c *Config) normalize() error {
 	var err error
 	if strings.TrimSpace(c.AuthDir) == "" {
 		c.AuthDir = defaultAuthDir()
+	}
+	// 裸名域偏好（issue #320）：写错的值静默跳过等于「配了不生效」，保存时就点名。
+	switch v := strings.ToLower(strings.TrimSpace(c.Models.BareRealm)); v {
+	case "", "cn", "global", "auto":
+		c.Models.BareRealm = v
+	default:
+		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
 	}
 	if err = c.normalizeThinking(); err != nil {
 		return err

@@ -190,6 +190,9 @@ type Panel struct {
 	// campaignCacheMu/campaignCache 活动进度查询的短时缓存（campaign.go）。
 	campaignCacheMu sync.Mutex
 	campaignCache   campaignCacheEntry
+	// campaignCodeMu/campaignCode 从官方横幅发现的活动码短时缓存（campaign.go）。
+	campaignCodeMu sync.Mutex
+	campaignCode   campaignCodeEntry
 	// taskLive 实时任务快照与「同一时刻只跑一轮」的闸门（tasklive.go）。
 	taskLive liveCache
 }
@@ -306,6 +309,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/quotascan", p.quotaScan)
 	p.mux.HandleFunc("POST /panel/api/quotascan/run", p.quotaScanRun)
 	p.mux.HandleFunc("GET /panel/api/models", p.models)
+	// 单模型测试：把一次最小对话钉在指定账号上（issue #334）。旁路观测，不动选号状态。
+	p.mux.HandleFunc("POST /panel/api/models/test", p.modelTest)
 	// (账号 × 模型) 手动开关：运维显式禁用某账号的某模型（永久语义，仅手动解）。
 	// 与上游触发的临时冷却（6004/11102）正交，且手动优先。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/model_toggle", p.modelToggle)

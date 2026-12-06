@@ -463,6 +463,8 @@ func main() {
 		AllowedModels:    allowedModels,
 		AllowlistEnabled: allowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
+		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
+		BareRealm: cfg.Models.BareRealm,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
@@ -685,10 +687,7 @@ func main() {
 	modelLimits.Start(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
-	go func() {
-		defer close(proxyDone)
-		proxies.Run(proxyCtx)
-	}()
+	// 周期探测的 goroutine 在下面的预热段里起（issue #330：必须先 CheckAll 再 Run）。
 	defer func() { stopProxies(); <-proxyDone }()
 	updateManager.SetRestart(stop)
 	go updateManager.Run(ctx)
@@ -760,10 +759,17 @@ func main() {
 	// 一个 healthy 都没有，经代理的预热请求必然拿到 "no healthy proxy available"，
 	// 日志看起来像线路坏了、实际上只是还没探。有上限、仍是异步（监听已在此之前 bind）。
 	go func() {
+		defer close(proxyDone)
 		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		proxies.CheckAll(probeCtx)
 		cancel()
-		warmModelRates(ctx, up, p)
+		// 周期探测在首轮之后才起（issue #330）：Run 的第一轮会把 attemptedAt 为零的
+		// 节点全部立刻派给 probe worker 并置 checking，而 Probe 撞上 checking 是直接
+		// 返回 nil（「已在探测」当成成功）——CheckAll 因此瞬间返回，预热仍会在探测
+		// 完成前跑，重启时那条 "no healthy proxy available" 的假 WARN 照样出现。
+		// 反过来放就没事：CheckAll 已把每个节点探完，Run 起手时没有 due 的节点。
+		go warmModelRates(ctx, up, p)
+		proxies.Run(proxyCtx)
 	}()
 
 	// 诊断用：WB2API_PPROF=127.0.0.1:6060 时另起一个只跑 pprof 的监听。
@@ -1121,6 +1127,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		AllowedModels:    newAllowedModels,
 		AllowlistEnabled: newAllowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
+		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
+		BareRealm: newCfg.Models.BareRealm,
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
