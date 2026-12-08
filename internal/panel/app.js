@@ -723,8 +723,13 @@ function renderAccounts(list) {
     // （后端 relogin/start 直接回 400 static_api_key_account），一律不给；
     // needs_relogin 是后端结论（disabled && disabled_cause == "auth"）；
     // session_dead_fails > 0 且未禁用是「上游已判死、号还在池里」的中间态，同样需要原位重登。
-    // authFixable 再挡一次 admin / upstream 禁用：重登解不开，不该给这个入口。
+    // 禁用成因（disabled_cause）决定「重登能不能修」：只有 auth（登录凭据坏了）能靠原位
+    // 重新授权恢复；admin（人工禁用）/ upstream（上游风控封禁）换一次凭据也解不开，给它们
+    // 挂「需重新授权」+ 重登按钮只会把人引向注定白跑一趟的 OAuth。
     // 判定内联在这里：本函数会被既有测试整块切出来在 vm 里执行，不能引用切片外的 helper。
+    const cause = s.disabled_cause || '';
+    const authFixable = cause !== 'admin' && cause !== 'upstream';
+    // authFixable 再挡一次 admin / upstream 禁用：重登解不开，不该给这个入口。
     const offerRelogin = !s.api_key && authFixable && (s.needs_relogin === true || ((s.session_dead_fails || 0) > 0 && !s.disabled));
     // 无个人成长体系的账号（企业版 / 静态 API Key）：签到与成长任务端点在上游对自己
     // 恒失败，按钮点了只会报错，故不渲染；「额度」按钮走企业口径端点照常可用。
