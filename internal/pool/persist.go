@@ -461,19 +461,26 @@ func (p *Pool) stateOverviewLocked() stateFile {
 // stateOf 一个条目的持久化形态（落盘与快照镜像共用）。调用方持 p.mu。
 func stateOf(e *entry, now time.Time) stateAccount {
 	s := stateAccount{
-		Credits:                  e.credits,
-		CreditsRemainder:         e.creditsRemainder,
-		CreditsTotal:             e.creditsTotal,
-		Disabled:                 e.disabled,
-		Paused:                   e.paused,
-		Group:                    e.group,
-		Remark:                   e.remark,
-		SuccessCount:             e.successCount,
-		ErrTotal:                 e.errTotal,
-		LastSuccess:              e.lastSuccess,
-		LastErr:                  e.lastErr,
-		LastCheckinDay:           e.lastCheckinDay,
-		TokenUsage:               e.tokenUsage,
+		Credits:          e.credits,
+		CreditsRemainder: e.creditsRemainder,
+		CreditsTotal:     e.creditsTotal,
+		Disabled:         e.disabled,
+		Paused:           e.paused,
+		Group:            e.group,
+		Remark:           e.remark,
+		SuccessCount:     e.successCount,
+		ErrTotal:         e.errTotal,
+		LastSuccess:      e.lastSuccess,
+		LastErr:          e.lastErr,
+		LastCheckinDay:   e.lastCheckinDay,
+		TokenUsage:       e.tokenUsage,
+		// AuthFault/AuthFaultAt 类型化认证故障：落盘后重启仍能给出「需重登」入口
+		// 与禁用原因（上游重构 stateOf 时这几个 fork 字段的赋值反复被漏掉）。
+		AuthFault:   e.authFault,
+		AuthFaultAt: e.authFaultAt,
+		// AuthEpoch 凭证代次必须落盘：重启时与 auth 文件里的 auth.epoch 对账，
+		// 判断「凭据是否比 state 记录的新」（见 authfault.go 的启动对账）。
+		AuthEpoch:                e.authEpoch,
 		SoftStreak:               e.softStreak,
 		SessionDeadFails:         e.sessionDeadFails,
 		ConsecutiveFails:         e.consecutiveFails,
