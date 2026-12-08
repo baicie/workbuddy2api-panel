@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -614,7 +615,7 @@ type Config struct {
 
 		// QuotaScanEnabled 主动配额扫描开关。**默认 false**：这是真计费请求
 		// （每条线一次最小对话），不是免费探测，必须运维显式 opt-in。
-		// 热生效（SetQuotaScanInterval），不进 restartRequiredFields。
+		// 只在启动装配期读取（建/销毁状态机），**改完要重启**，列在 restartRequiredFields。
 		QuotaScanEnabled bool `json:"quota_scan_enabled"`
 		// QuotaScanIntervalMinutes 扫描周期，默认 360（6 小时），合法区间 30~10080。
 		// 比额度重置周期更密没有收益：满的线在重置前扫多少次都是满的。
@@ -622,6 +623,7 @@ type Config struct {
 		// QuotaScanBatch 每轮最多发几条。串行 + 间隔，别和真实请求抢上游。
 		QuotaScanBatch int `json:"quota_scan_batch"`
 		// QuotaScanModels 要盯的模型白名单；空 = 用每个账号近期实测过的模型。
+		// 只在启动装配期注入 scheduler（改完要重启），与周期/条数/阈值的热生效不同。
 		QuotaScanModels []string `json:"quota_scan_models"`
 		// QuotaScanMaxFails 连续失败几次推到下一周期（不再短退避）。
 		QuotaScanMaxFails int `json:"quota_scan_max_fails"`
@@ -1047,6 +1049,88 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// FillMissingConfigKeys 把「当前版本才有、用户 config.json 里没有」的配置项按默认值
+// 补写进去，返回补上的键路径（点分隔、已排序）。
+//
+// 为什么需要：Load 先铺 Default() 再解析文件，缺键在运行时本来就是默认值——行为一直
+// 是对的，只是升级后用户翻自己的 config.json 根本看不出多了哪些开关（issue #341，例
+// 子就是 pool.quota_scan_enabled）。这里只补缺的键：已有值一个字节不动（数字用
+// UseNumber 保住原字面量），用户手写的未知键原样保留，写盘走 safefile 原子替换并留
+// config.json.bak。什么都不缺时不重写文件（稳态零副作用）。
+func FillMissingConfigKeys(path string) ([]string, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := safefile.Read(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // 保住大整数/小数的原字面量，别经 float64 走一圈
+	cur := map[string]any{}
+	if err := dec.Decode(&cur); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	def, err := defaultConfigMap()
+	if err != nil {
+		return nil, err
+	}
+	added := mergeMissingKeys(cur, def, "")
+	if len(added) == 0 {
+		return nil, nil
+	}
+	sort.Strings(added)
+	out, err := json.MarshalIndent(cur, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	if err := safefile.WriteKeep(path, out, 0o600); err != nil {
+		return nil, fmt.Errorf("write config: %w", err)
+	}
+	return added, nil
+}
+
+// defaultConfigMap 是「当前版本认识的配置项」及其默认值，口径同 WriteDefault
+// 生成起步配置（Default() + normalize 补齐展示值）。
+func defaultConfigMap() (map[string]any, error) {
+	c := Default()
+	_ = c.normalize() // Default() 全合法，这里只补 header/idle 超时之类的展示值
+	b, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("marshal default config: %w", err)
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("parse default config: %w", err)
+	}
+	return m, nil
+}
+
+// mergeMissingKeys 递归补缺，返回补上的键路径（点分隔）。
+func mergeMissingKeys(dst, def map[string]any, prefix string) []string {
+	var added []string
+	for k, v := range def {
+		p := prefix + k
+		have, ok := dst[k]
+		if !ok {
+			// 空 api_key 不补：文件里没这一项 = 不鉴权，塞个空串只会让人以为配过。
+			if p == "api_key" {
+				continue
+			}
+			dst[k] = v
+			added = append(added, p)
+			continue
+		}
+		dstMap, dOK := have.(map[string]any)
+		defMap, sOK := v.(map[string]any)
+		if dOK && sOK { // 两边都是对象才下钻；类型不对就当用户自定义，不碰
+			added = append(added, mergeMissingKeys(dstMap, defMap, p+".")...)
+		}
+	}
+	return added
 }
 
 // ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
@@ -1535,6 +1619,23 @@ func (c *Config) normalize() error {
 	// 不设非零默认是有意的——这是钱相关开关，升级不该静默放宽既有防护。
 	if c.Pool.CreditFloorMaxRate < 0 {
 		c.Pool.CreditFloorMaxRate = 0
+	}
+	// 主动配额扫描参数（面板配置页可改）。周期按 quotascan 的合法区间钳制：
+	// 太密会把上游打穿、太疏等于没开；0/负数一律回落默认 360，不表示「关闭」——
+	// 关闭只由 quota_scan_enabled 决定，两个语义分开。
+	switch {
+	case c.Pool.QuotaScanIntervalMinutes <= 0:
+		c.Pool.QuotaScanIntervalMinutes = 360
+	case c.Pool.QuotaScanIntervalMinutes < 30:
+		c.Pool.QuotaScanIntervalMinutes = 30
+	case c.Pool.QuotaScanIntervalMinutes > 10080:
+		c.Pool.QuotaScanIntervalMinutes = 10080
+	}
+	if c.Pool.QuotaScanBatch <= 0 {
+		c.Pool.QuotaScanBatch = 4
+	}
+	if c.Pool.QuotaScanMaxFails <= 0 {
+		c.Pool.QuotaScanMaxFails = 3
 	}
 	if c.Pool.BreakerThreshold <= 0 {
 		c.Pool.BreakerThreshold = 3

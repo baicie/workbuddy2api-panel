@@ -127,6 +127,22 @@ func main() {
 		}
 	}
 
+	// 升级后新增的配置项在旧 config.json 里是看不见的（运行时已按默认值生效，
+	// 但用户翻文件不知道有这个开关，issue #341）。只补缺的键，已有值不动。
+	if loadedFrom != "" {
+		if added, ferr := FillMissingConfigKeys(loadedFrom); ferr != nil {
+			log.Printf("[config] 补齐新配置项失败（不影响运行）：%v", ferr)
+		} else if len(added) > 0 {
+			// 补齐数量可能几十个，整行打出来没人看：只列前 8 个，其余在文件里。
+			show, suffix := added, ""
+			if len(show) > 8 {
+				show, suffix = show[:8], " …"
+			}
+			log.Printf("[config] config.json 已补齐 %d 个新配置项（值取默认）：%s%s",
+				len(added), strings.Join(show, ", "), suffix)
+		}
+	}
+
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
@@ -687,8 +703,23 @@ func main() {
 	modelLimits.Start(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
-	// 周期探测的 goroutine 在下面的预热段里起（issue #330：必须先 CheckAll 再 Run）。
 	defer func() { stopProxies(); <-proxyDone }()
+	// 首轮探测起在所有会经代理的启动路径之前（issue #340）：重启后此刻一个 healthy 都没有，
+	// 而 warm、billing 启动刷新、真实入站都赶在这次探测之前——billing 刷 WARN、入站 503。
+	// 屏障本身在 proxypool 的选号处（route 会等这一轮），这里只保证「探测在跑」这个标记
+	// 早于排程起手；周期探测必须等 CheckAll 回来才起（issue #330：Run 第一轮会把 attemptedAt
+	// 为零的节点置 checking，而 Probe 撞上 checking 直接返回 nil，CheckAll 因此瞬间返回）。
+	// warm 也挂在这一轮之后：倍率只在 FetchModels/FetchGlobalModelInfos 成功时填充，重启后
+	// 到首次访问模型目录之前 ModelRate 恒返回空串，积分兜底在这段空窗期形同虚设（实测
+	// 重启 2 分钟后 97 分的账号打收费模型归零）。异步执行，失败仅记日志。
+	go func() {
+		defer close(proxyDone)
+		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		proxies.CheckAll(probeCtx)
+		cancel()
+		go warmModelRates(ctx, up, p)
+		proxies.Run(proxyCtx)
+	}()
 	updateManager.SetRestart(stop)
 	go updateManager.Run(ctx)
 	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
@@ -748,29 +779,6 @@ func main() {
 		go gw.WatchCatalog(ctx, time.Duration(cfg.Watchdog.IntervalSeconds)*time.Second, nil)
 		log.Printf("watchdog: 上游目录监控开（未配置 alerting，仅写日志），每 %ds", cfg.Watchdog.IntervalSeconds)
 	}
-
-	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
-	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
-	// ModelRate 恒返回空串——积分保底的目录兜底在这段空窗期内形同虚设，触底号
-	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
-	// 模型归零；倍率表当时尚未建立）。
-	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	// 先等一轮代理探测再预热（issue #317）：节点的健康状况要探测过才有，重启后此刻
-	// 一个 healthy 都没有，经代理的预热请求必然拿到 "no healthy proxy available"，
-	// 日志看起来像线路坏了、实际上只是还没探。有上限、仍是异步（监听已在此之前 bind）。
-	go func() {
-		defer close(proxyDone)
-		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		proxies.CheckAll(probeCtx)
-		cancel()
-		// 周期探测在首轮之后才起（issue #330）：Run 的第一轮会把 attemptedAt 为零的
-		// 节点全部立刻派给 probe worker 并置 checking，而 Probe 撞上 checking 是直接
-		// 返回 nil（「已在探测」当成成功）——CheckAll 因此瞬间返回，预热仍会在探测
-		// 完成前跑，重启时那条 "no healthy proxy available" 的假 WARN 照样出现。
-		// 反过来放就没事：CheckAll 已把每个节点探完，Run 起手时没有 due 的节点。
-		go warmModelRates(ctx, up, p)
-		proxies.Run(proxyCtx)
-	}()
 
 	// 诊断用：WB2API_PPROF=127.0.0.1:6060 时另起一个只跑 pprof 的监听。
 	// 默认不开启（不设环境变量就完全没有这个监听），供「并发一高就降速」这类
@@ -1167,7 +1175,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 主动配额扫描周期热生效：0 = 关闭。开关本身要重启（要建/销毁状态机），
 	// 周期与批量只改节流，随时可改。
 	if newCfg.Pool.QuotaScanEnabled {
-		sch.SetQuotaScanInterval(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes) * time.Minute)
+		sch.SetQuotaScanParams(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes)*time.Minute,
+			newCfg.Pool.QuotaScanBatch, newCfg.Pool.QuotaScanMaxFails)
 	}
 	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
 	p.SetCreditFloorMaxRate(newCfg.Pool.CreditFloorMaxRate) // 保底倍率上限热生效（0 = 严格模式）
@@ -1268,6 +1277,12 @@ func restartRequiredFields(current, next *Config) []string {
 	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
 	changed("session_sticky.max_messages", current.SessionSticky.MaxMessages, next.SessionSticky.MaxMessages)
+	// 主动配额扫描开关只在启动装配期读（建/销毁状态机与扫描循环），面板改完必须重启。
+	// 周期/条数/阈值是热生效的，不列进来。不列这一项的表现是：面板说「已保存并立即生效」，
+	// 实际扫描没起、也没有任何提示。
+	changed("pool.quota_scan_enabled", current.Pool.QuotaScanEnabled, next.Pool.QuotaScanEnabled)
+	// 模型白名单与开关同形：只在装配期注入 scheduler（没有热改入口），改完要重启。
+	changed("pool.quota_scan_models", current.Pool.QuotaScanModels, next.Pool.QuotaScanModels)
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)
