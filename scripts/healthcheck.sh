@@ -95,6 +95,34 @@ if [ -f "$CF_CONF" ]; then
   fi
 fi
 
+# 节假日日历：new-api 每 7 天刷新一次，供渠道时间窗区分工作日/节假日。
+# 过期或未加载不会让服务报错，只会让判断静默退回按星期——所以必须主动告警，
+# 否则国庆期间会按工作日高峰跑，与上游峰谷计费口径不符。
+# 阈值 30 天：远大于 7 天的刷新周期，只有连续多次失败才会触发。
+holiday=$(curl -sS -m 15 "https://newapi.moonbyte.top:8443/api/status" 2>/dev/null \
+  | python3 -c "
+import json,sys
+try:
+    raw=json.load(sys.stdin)
+    h=(raw.get('data') or raw).get('holiday_calendar') or {}
+    print('%s %s %s' % (h.get('loaded'), h.get('off_days') or 0, h.get('age_hours')))
+except Exception:
+    print('')
+" 2>/dev/null)
+if [ -z "$holiday" ]; then
+  warn "holiday calendar: status endpoint unreachable"
+else
+  set -- $holiday
+  h_loaded=$1; h_days=$2; h_age=$3
+  if [ "$h_loaded" != "True" ]; then
+    note "holiday calendar never loaded (all sources failed)"
+  elif [ "${h_days:-0}" -lt 10 ]; then
+    note "holiday calendar suspiciously small ($h_days off-days)"
+  elif [ "$h_age" != "None" ] && [ "${h_age:-0}" -ge 720 ]; then
+    note "holiday calendar stale (${h_age}h since last refresh)"
+  fi
+fi
+
 if [ "$fail" -eq 0 ]; then
   echo "[$(ts)] ok" >> "$STATE"
 elif [ -f "$WEBHOOK_FILE" ]; then
