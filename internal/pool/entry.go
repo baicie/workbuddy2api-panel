@@ -413,6 +413,10 @@ type entry struct {
 	// invalid_grant / 12153 / gateway401 / unknown）。运维据此区分「等窗口过了重登就行」
 	// 与「这个号彻底废了」（issue #370）。与 renewDead 同生命周期，同样不持久化。
 	renewDeadKind string
+	// authEpoch state.json 里记录的凭证代次（与 auth 文件里的 auth.epoch 对账）。
+	// 只用于跨重启修复「凭据换新成功但 state.json 写失败」的窗口，见
+	// pool.reconcileCredEpochLocked。
+	authEpoch uint64
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
