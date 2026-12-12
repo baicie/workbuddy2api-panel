@@ -863,6 +863,10 @@ func TestPausedStillTravels(t *testing.T) {
 // 断言：排程的小时数按 CST 解释，CI runner 在 UTC，用宿主时钟取「上一小时」时
 // UTC 16:00 之后那个时点在 CST 还是未来，补跑不触发（binaries #317 实测）。
 // 钉住「取当前时刻必须走 cst.Now()」。
+// schedUTCHostEnv 子进程「宿主时区=UTC」标记：父进程启动子进程时设置，子进程据此
+// 走「直接跑被测用例」分支，避免无限递归。
+const schedUTCHostEnv = "WB_SCHED_UTC_HOST_TEST"
+
 func TestMissedSlotsIsHostTimezoneIndependent(t *testing.T) {
 	if os.Getenv(schedUTCHostEnv) == "1" {
 		// 子进程分支：宿主时区必须是 UTC，否则 TZ 注入失效、本用例失去意义。
