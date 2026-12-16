@@ -22,7 +22,7 @@ func (t uaCaptureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // TestUserAgentDefaultEmptyKeepsClientUA 默认（UserAgent/client_name 空）行为：
 // chat/refresh 路径 UA=默认 WorkBuddy 三段式；activities 上报（/v2/report）自
 // 2026-10-28 起改走 **chatBase**，UA 也随之变成同样的三段式——5.9.3 真机 /v2/report
-// 实测就是三段式（版本段跟当前分发包，现 `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0`），
+// 实测就是三段式（版本段跟当前分发包，现 `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`），
 // 不是 billing 的 axios。
 // 真正的 billing 端点（checkin / balance / 明细）仍走 axios/1.16.1（billingUA）。
 // 显式 client_name="SaaS" 才还原"billing 不设 UA"的旧行为。
@@ -164,9 +164,9 @@ func TestFetchModelsUsesConfiguredUA(t *testing.T) {
 // --- A 段：UA 对齐官方 WorkBuddy 三段式 ---
 
 const (
-	defaultUAString      = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+	defaultUAString      = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
 	explicitString       = "MyCustomAgent/3.1"
-	clientVerUAString    = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.181.0"
+	clientVerUAString    = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.185.0"
 	billingUAWorkBuddy   = "axios/1.16.1"
 	billingUACustomVer   = "axios/1.16.1"
 	billingUAAgentString = "BillingAgent/1"
@@ -339,9 +339,11 @@ func TestBillingUA_WhenClientNameEmpty(t *testing.T) {
 
 // TestCheckinUASplit 签到族与其他 billing 路径分属两条 UA 分支。
 //
-// CN 签到 → `WorkBuddy/<ver>`（5.12.0 起客户端如此）；CN 余额 → axios；global 签到
-// 按原样 axios（没有该分发包的实测支撑不动它）；显式 user_agent 仍最高优先；
+// 签到 → Electron 全串（5.12.0 起客户端如此）；余额 → axios；显式 user_agent 仍最高优先；
 // client_name=SaaS 一个 UA 都不发。判据只有这几条，别再加路径白名单——签到族就这两条。
+const checkinUACN = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+const checkinUAGL = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+
 func TestCheckinUASplit(t *testing.T) {
 	cn := &auth.Auth{AccessToken: "at", UID: "u-cn"}
 	gl := globalAuth()
@@ -356,10 +358,10 @@ func TestCheckinUASplit(t *testing.T) {
 		a    *auth.Auth
 		want string
 	}{
-		{"CN签到", "/v2/billing/meter/daily-checkin", New(), cn, "WorkBuddy/5.12.3"},
-		{"CN签到活动状态", "/v2/billing/meter/checkin-activity-status", New(), cn, "WorkBuddy/5.12.3"},
+		{"CN签到", "/v2/billing/meter/daily-checkin", New(), cn, checkinUACN},
+		{"CN签到活动状态", "/v2/billing/meter/checkin-activity-status", New(), cn, checkinUACN},
 		{"CN余额", "/v2/billing/meter/get-user-resource", New(), cn, "axios/1.16.1"},
-		{"global签到", "/v2/billing/meter/daily-checkin", New(), gl, "axios/1.16.1"},
+		{"global签到", "/v2/billing/meter/daily-checkin", New(), gl, checkinUAGL},
 		{"显式UA优先", "/v2/billing/meter/daily-checkin", explicit, cn, "my-agent/1.0"},
 		{"SaaS不发UA", "/v2/billing/meter/daily-checkin", saas, cn, ""},
 	}
@@ -371,6 +373,35 @@ func TestCheckinUASplit(t *testing.T) {
 		tc.c.BillingHeaders(req, tc.a)
 		if got := req.Header.Get("User-Agent"); got != tc.want {
 			t.Errorf("%s %s: UA=%q want %q", tc.name, tc.path, got, tc.want)
+		}
+	}
+}
+
+
+// TestBillingResourceAcceptLanguage 资源包三条 billing 路径的 Accept-Language
+// （2026-12-16 动态抓包：CN zh、GL en；签到族不带）。
+func TestBillingResourceAcceptLanguage(t *testing.T) {
+	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
+	gl := globalAuth()
+	cases := []struct {
+		name, path string
+		a          *auth.Auth
+		want       string
+	}{
+		{"CN summary", "/billing/meter/get-user-resource-summary", cn, "zh"},
+		{"GL summary", "/billing/meter/get-user-resource-summary", gl, "en"},
+		{"GL paid", "/billing/meter/get-user-resource-paid-packages", gl, "en"},
+		{"GL free", "/billing/meter/get-user-resource-free-packages", gl, "en"},
+		{"CN checkin", "/v2/billing/meter/checkin-activity-status", cn, ""},
+	}
+	for _, tc := range cases {
+		req, err := http.NewRequest(http.MethodPost, "https://billing.example"+tc.path, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		New().BillingHeaders(req, tc.a)
+		if got := req.Header.Get("Accept-Language"); got != tc.want {
+			t.Errorf("%s %s: Accept-Language=%q want %q", tc.name, tc.path, got, tc.want)
 		}
 	}
 }
