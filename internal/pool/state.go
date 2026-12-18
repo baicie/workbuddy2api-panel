@@ -1035,6 +1035,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ConsecutiveFails:     e.consecutiveFails,
 		DegradeUntil:         e.degradeUntil,
 		InFlight:             int(e.inFlight.Load()),
+		InFlightMax:          p.inFlightLimit(e),
 		BreakerFails:         e.fails,
 		BreakerUntil:         e.breakerUntil,
 		// 认证故障与禁用成因必须透出：面板据此区分「需要重新授权」与「管理员禁用」，
