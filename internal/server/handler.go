@@ -399,6 +399,8 @@ func NewHandler(cfg Config) *Handler {
 	// /v1/models 是双协议共用端点：Anthropic 官方 SDK 用 x-api-key，
 	// OpenAI 系客户端用 Bearer，两种携带方式都必须放行（见 withDualAuth）。
 	h.mux.HandleFunc("GET /v1/models", h.withDualAuth(h.models))
+	// Codex 原生模型目录（issue #406）：{"models":[...]}，供 Codex 桌面端的 model_catalog_url 拉取。
+	h.mux.HandleFunc("GET /codex/models", h.withAuth(h.codexModels))
 	h.mux.HandleFunc("GET /v1/capacity", h.withAuth(h.capacity))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
@@ -1207,8 +1209,9 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	}
 	// 失败负缓存：冷却期内不再请求上游。
 	if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
+		stale := dynamicModelsCache.ids
 		dynamicModelsCache.RUnlock()
-		return nil
+		return stale
 	}
 	dynamicModelsCache.RUnlock()
 
@@ -1230,12 +1233,15 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 		if err == nil {
 			err = fmt.Errorf("models api returned empty list")
 		}
-		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 内不再重试，cn: 模型暂不列出）: %v",
+		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 内不再重试，先沿用上次成功快照）: %v",
 			modelsFetchFailCooldown, err)
 		dynamicModelsCache.Lock()
 		dynamicModelsCache.lastFail = time.Now()
+		stale := dynamicModelsCache.ids
 		dynamicModelsCache.Unlock()
-		return nil
+		// 失败回退：TTL 已过也先沿用上次成功快照——直接返回空会让 /v1/models 的
+		// cn: 段整段消失（客户端缓存随之清空），等下一次拉取成功才回来。
+		return stale
 	}
 	dynamicModelsCache.Lock()
 	dynamicModelsCache.ids = infos
@@ -1723,6 +1729,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 同号重试（保住账号级前缀缓存，不换号不罚号、不占 MaxRotate 槽位），仍 11133
 	// 才按原样 400 透传。
 	paramInvalidRetried := false
+	// afterToolsApplied 本次请求是否已做过 11153 修复（工具结果与尾部 user 之间
+	// 插空 assistant，见 upstream/aftertools.go）。只做一次：形态修过仍被拒就是
+	// 同一形态的确定性拒绝，重复插只会改坏历史。
+	afterToolsApplied := false
 	// paramInvalidRetryUID 非空 = 下一轮要钉死用这个账号重试（11133 偶发重试：同号才能
 	// 保住账号级前缀缓存，换号就是几十万 token 的全量 miss）。
 	paramInvalidRetryUID := ""
@@ -1764,7 +1774,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" {
+	// 今日到期积分优先清仓（硬路由）开启期间绕过会话粘性：请求每次按池内今日到期
+	// 顺序重新选号（含切号导致的前缀缓存失效），不再把会话钉在旧绑定号上。
+	// 关闭后粘性自动恢复；已存在的绑定保留到 TTL 过期。
+	followExpiringToday := h.cfg.Pool.ExpiringTodayFirst()
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !followExpiringToday {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
@@ -2316,6 +2330,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		var hopTiming upstream.ChatTiming
 		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
 		chatMeta.Model = curModel
+		// 11153 记忆：该模型拒过「工具结果后直接跟 user」的历史 → 出站前先补空
+		// assistant（aftertools.go），不必每条都先吃一次 400 再重试。
+		body = upstream.ReplyAfterToolsIfKnown(bareModel, body)
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
@@ -2418,6 +2435,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
 				return
+			}
+			// 11153「the conversation must end with a user message」：个别模型拒绝
+			// 「工具结果后直接跟用户消息」的历史。请求形态问题、与账号无关（换号必然
+			// 再撞）：在工具结果与尾部 user 之间补一条空 assistant 后重试一次，不罚号、
+			// 不占轮转预算；后续同模型请求由上面的记忆直修，不再先吃一次 400。
+			if !afterToolsApplied && upstream.IsAfterToolsRefused(string(respBody)) {
+				if fixed, ok := upstream.ReplyAfterTools(body); ok {
+					body = fixed
+					afterToolsApplied = true
+					upstream.RememberAfterTools(bareModel)
+					delete(triedFor(curModel), acct.UID)
+					failKeepBinding(acct.UID)
+					log.Printf("WARN: [server] 11153 acct=%s model=%s: inserted empty assistant between tool result and user message, retry once",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel)
+					i--
+					continue
+				}
 			}
 			// ⭐ 模型降级（pool.model_fallback）：**仅 6004 模型级限流**触发。
 			//
@@ -2758,7 +2792,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.cfg.Pool.BlockModelClear(acct.UID, curModel)
 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
+		// 今日到期硬路由开启期间不写绑定（下次请求仍按池内今日到期顺序选号）。
+		if stickAllowed && bindKey != "" && h.cfg.Session != nil && !followExpiringToday {
 			h.cfg.Session.Bind(bindKey, acct.UID)
 		}
 		if peek.Stream && !h.cfg.PseudoStream {
