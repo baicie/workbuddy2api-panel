@@ -1046,7 +1046,23 @@ func (h *Handler) modelList() []map[string]any {
 	// 付费变体（ModelRateLimitCap.paidId）：官方客户端把付费档并进免费那一行，
 	// 所以它不在客户端菜单里；但网关用户可以显式点名它、按积分续跑（#310），
 	// 不列出来客户端就发现不了。与出图条目同形态：纯附加字段，不改既有条目。
-	out = append(out, h.paidVariantEntries()...)
+	// 若付费变体本身也出现在主目录中（如 cn:hy4flash），跳过重复条目。
+	seenIDs := make(map[string]bool, len(out))
+	for _, e := range out {
+		if id, _ := e["id"].(string); id != "" {
+			seenIDs[id] = true
+		}
+	}
+	for _, e := range h.paidVariantEntries() {
+		id, _ := e["id"].(string)
+		if id != "" && seenIDs[id] {
+			continue
+		}
+		if id != "" {
+			seenIDs[id] = true
+		}
+		out = append(out, e)
+	}
 	disambiguatePromoNames(out)
 	// 精确路由名透出（对齐上游 #20）：match 不含通配、规则确实会命中、且目标条目在
 	// 本次可见列表里时，克隆目标条目、以 match 为 id 列出并附 routed_to。客户端只
@@ -1787,6 +1803,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			stickyUID = uid
 		}
 	}
+	// 降级换模型后按新模型重解析粘性（issue #407）：全池原模型 6004 时上面的
+	// ResolveForModel 可用集合为空 → stickyUID 空，降级模型上每轮加权随机选号
+	// （报告实测：同一会话降级后 423 个请求切号 278 次）。降级真正改掉 curModel
+	// 的两个入口（tryPoolQuotaFallback / 无号降级分支）按新模型重解析：绑定号对
+	// 降级模型仍可用 → 原地保号；不可用 → 重新分配并重绑，与「一开始就请求
+	// 降级模型」的粘性语义一致。model-first 同账号重试路径刻意不调：那里的既定
+	// 语义是 sticky 保持、不重绑。
+	stickyModelFor := func(m string) string {
+		if realm == "global" && !strings.Contains(m, ":") {
+			return "global:" + m
+		}
+		return m
+	}
+	resolveSticky := func() {
+		if !stickAllowed || h.cfg.Session == nil || bindKey == "" || followExpiringToday {
+			return
+		}
+		stickyUID = ""
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
+			stickyUID = uid
+		}
+	}
 
 	// 轮级聚合键：按 body 里最后一条 user 消息派生（同轮内所有上游调用同键，
 	// 换 user 消息换键）。#170 起带会话键的客户端也统一走轮级（对齐官方桌面 CLI
@@ -2060,6 +2098,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		applyFallback(to)
 		st.modelEff = to
 		clear(tried)
+		resolveSticky()
 		return true
 	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
@@ -2147,6 +2186,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("model fallback: %s -> %s (no account for model, 6004 blocked)", curModel, to)
 				if applyFallback(to) {
 					st.modelEff = to
+					resolveSticky()
 					// 新模型有自己的一张 tried 表；原模型上试过的账号不会带过去。
 					accountTries = 0
 					accountBudgetSpent = false
