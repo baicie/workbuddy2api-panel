@@ -67,9 +67,12 @@ type Config struct {
 	// 那份，否则会出现「面板显示超额、请求照样放行」。
 	ModelLimits *ratelimit.Tracker
 
-	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
-	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
+	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 PanelPath 前缀下（缺省
+	// /panel/），面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
 	Panel http.Handler
+	// PanelPath 面板对外访问路径（config panel.path，如 "/secret-x"）。空 / 非法值
+	// 回落 "/panel"；只影响外层挂载与豁免判定，面板内部路由恒为 /panel/*。
+	PanelPath string
 
 	// Live 运行期可变配置（面板在线改 api_key / soft_rate / 脱敏开关时立即生效）。
 	// nil 时回退静态字段（测试与裸用场景）。
@@ -312,6 +315,9 @@ type Handler struct {
 	// GET,DELETE,cancel,input_items）。进程内 TTL 表，重启即丢、不跨副本，语义见
 	// responses.go 末尾 responses_store 段落。
 	respStore *responsesStore
+	// panelBase 面板对外路径前缀（无尾斜杠，cfg.Panel 为 nil 时为空）：外层挂载、
+	// 跨站写闸与 IP 黑名单豁免都按它判。面板内部路由仍是 /panel/*。
+	panelBase string
 }
 
 // NewHandler 构建 handler。
@@ -409,7 +415,13 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /healthz/auth", h.healthzAuth)
 	h.mux.HandleFunc("GET /healthz/proxy", h.healthzProxy)
 	if cfg.Panel != nil {
-		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
+		base, perr := NormalizePanelPath(cfg.PanelPath)
+		if perr != nil {
+			base = "/panel" // 配置层已校验；测试/裸用传了非法值就回落缺省
+		}
+		h.panelBase = base
+		// 自定义路径时面板看到的仍是 /panel/*（内部路由与白名单按它写死）。
+		h.mux.Handle(base+"/", panelAt(base, cfg.Panel))
 	}
 	if cfg.AdminEnabled {
 		h.mux.HandleFunc("POST /admin/tasks/{name}/run",
@@ -449,12 +461,70 @@ func isChatEntry(path string) bool {
 	return false
 }
 
+// reservedPanelRoots 面板 path 不能占用的既有顶层路由首段（占了会被既有路由遮蔽
+// 或反过来遮它）。对照 NewHandler 里注册的全部顶层 pattern。
+var reservedPanelRoots = map[string]bool{
+	"v1": true, "v2": true, "admin": true, "healthz": true, "metrics": true,
+	"status": true, "mcp": true, "messages": true, "codex": true,
+}
+
+// NormalizePanelPath 归一化 panel.path：空 = "/panel"；否则必须以 / 开头、去掉尾
+// 斜杠、每段只允许 [A-Za-z0-9_-]，且首段不能撞既有顶层路由。配置层与挂载点同一口径。
+func NormalizePanelPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/panel", nil
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "", fmt.Errorf("panel.path: %q 不能是根路径", raw)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("panel.path: %q 必须以 / 开头", raw)
+	}
+	segs := strings.Split(p[1:], "/")
+	for _, seg := range segs {
+		if seg == "" || strings.IndexFunc(seg, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+		}) >= 0 {
+			return "", fmt.Errorf("panel.path: %q 片段 %q 非法（只允许字母、数字、_、-）", raw, seg)
+		}
+	}
+	if reservedPanelRoots[strings.ToLower(segs[0])] {
+		return "", fmt.Errorf("panel.path: %q 与既有路由 /%s 冲突", raw, segs[0])
+	}
+	return p, nil
+}
+
+// panelAt 把面板的外部路径前缀改写成内部的 /panel 前缀：面板 mux、免鉴权白名单
+// 与鉴权都按 /panel 写死，这里一次前缀替换就够了，内部一处不用动。
+func panelAt(base string, panel http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, base+"/") {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/panel" + r.URL.Path[len(base):]
+			r.URL.RawPath = ""
+		}
+		panel.ServeHTTP(w, r)
+	})
+}
+
+// isPanelPath 面板路径（挂在哪就是哪）与内部 /panel/ 一样豁免跨站写闸与 IP 黑名单。
+// 未挂面板时沿用缺省前缀口径（既有测试与裸用场景）。
+func (h *Handler) isPanelPath(p string) bool {
+	base := h.panelBase
+	if base == "" {
+		base = "/panel"
+	}
+	return strings.HasPrefix(p, base+"/")
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 本地页面跨域（applyCORS，见文件末尾）：CORS 头必须在任何 WriteHeader 之前落，401/403 与
 	// 流式响应也要让浏览器读得到真实错误。面板 / admin 是管理面、与网关同源，
 	// 刻意不回 CORS——放开等于让同机任意网页借管理员密钥读面板数据、改配置。
 	// 预检不带凭据，直接 204；非本地来源不写头，照常落到下面的路由（浏览器读不到响应）。
-	if p := r.URL.Path; !strings.HasPrefix(p, "/panel/") && !strings.HasPrefix(p, "/admin/") {
+	if p := r.URL.Path; !h.isPanelPath(p) && !strings.HasPrefix(p, "/admin/") {
 		if origin := r.Header.Get("Origin"); origin != "" && applyCORS(w.Header(), origin, strings.TrimSpace(h.loadLive().APIKey) != "") {
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
@@ -464,9 +534,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
 	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
-	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
+	// /healthz 与面板（无论挂在哪）豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
 	// 门外（面板是唯一的在线恢复入口）。
-	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
+	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/healthz/") && !h.isPanelPath(p) && h.ipBlocked(r) {
 		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
 		return
 	}
@@ -1790,11 +1860,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	// 今日到期积分优先清仓（硬路由）开启期间绕过会话粘性：请求每次按池内今日到期
-	// 顺序重新选号（含切号导致的前缀缓存失效），不再把会话钉在旧绑定号上。
-	// 关闭后粘性自动恢复；已存在的绑定保留到 TTL 过期。
-	followExpiringToday := h.cfg.Pool.ExpiringTodayFirst()
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !followExpiringToday {
+	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：仅当本次确实存在窗口内
+	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
+	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
+	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
@@ -1817,10 +1887,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return m
 	}
 	resolveSticky := func() {
-		if !stickAllowed || h.cfg.Session == nil || bindKey == "" || followExpiringToday {
+		if !stickAllowed || h.cfg.Session == nil || bindKey == "" {
 			return
 		}
 		stickyUID = ""
+		// 降级换模型后按新模型判断硬路由候选：新模型上有窗口内到期候选时仍走硬路由，
+		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
+		if h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+			return
+		}
 		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
 			stickyUID = uid
 		}
@@ -2832,8 +2907,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.cfg.Pool.BlockModelClear(acct.UID, curModel)
 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-		// 今日到期硬路由开启期间不写绑定（下次请求仍按池内今日到期顺序选号）。
-		if stickAllowed && bindKey != "" && h.cfg.Session != nil && !followExpiringToday {
+		// 到期硬路由绕过粘性解析期间也照常记录（不影响硬路由选号；窗口桶烧完后粘性可
+		// 直接接回最近成功的暖号，且面板「粘性会话」计数反映真实绑定）。
+		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Bind(bindKey, acct.UID)
 		}
 		if peek.Stream && !h.cfg.PseudoStream {

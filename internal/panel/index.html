@@ -544,6 +544,16 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 .who .id { font-family: var(--mono); font-size: 11px; color: var(--ink-3); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc.md .who .nm { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .acc.md .who .nm .mid { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.acc.md .who .nm .mid-copy {
+  position: relative;
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px;
+  background: transparent; color: var(--ink-3); cursor: pointer;
+}
+/* 命中区外扩到 28×28：左右各 3px 落在 .nm 的 6px gap 里，不遮挡模型 ID 文本。 */
+.acc.md .who .nm .mid-copy::after { content: ''; position: absolute; inset: -3px; }
+.acc.md .who .nm .mid-copy:hover { color: var(--accent); background: var(--accent-soft); }
+.acc.md .who .nm .mid-copy svg { width: 14px; height: 14px; display: block; }
 .realm-tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font: 600 10px/1.2 var(--sans); color: var(--global); background: var(--global-soft); border: 1px solid color-mix(in srgb, var(--global) 28%, transparent); white-space: nowrap; vertical-align: middle; }
 .realm-row { display: flex; align-items: center; gap: 14px; padding: 4px 0 10px; }
 .realm-opt { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; }
@@ -795,6 +805,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   /* 吐字速率折线：独立一张图，主色实线 + 小圆点（悬停看该桶明细）。 */
   .uschart-body .speedline { fill: none; stroke: var(--accent); stroke-width: 1.8; opacity: .9; }
   .uschart-body .speeddot { fill: var(--accent); opacity: .85; }
+  /* 空档虚线：该小时无非流式速率样本，只连端点、不冒充实测值。 */
+  .uschart-body .speedgap { stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 3 3; opacity: .4; }
   .uschart-body { padding: 8px 10px 4px; }
   .uschart-body svg { display: block; width: 100%; height: auto; }
   .uschart-body .ax { stroke: var(--line); stroke-width: 1; }
@@ -2390,9 +2402,11 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">连败降权上限</span>
                 <input name="degrade_cooldown_max" placeholder="2h"></label>
               <label class="fld"><span class="lb">闲置补偿 / 小时</span>
-                <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5"></label>
+                <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5">
+                <span class="hint">填 0 会回落到默认 0.5（不允许关闭）</span></label>
               <label class="fld"><span class="lb">闲置补偿上限</span>
-                <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
+                <input name="idle_weight_max" type="number" step="0.1" placeholder="5">
+                <span class="hint">填 0 会回落到默认 5（不允许关闭）</span></label>
             </div>
             <div class="grid3">
               <label class="fld"><span class="lb">成本探索窗口</span>
@@ -2422,9 +2436,21 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             </div>
             <div class="switch"><span class="lb">快过期积分优先</span>
               <input type="checkbox" name="prefer_expiring"></div>
-            <div class="switch"><span class="lb">今日到期积分优先清仓（硬路由）</span>
+            <div class="switch"><span class="lb">到期积分优先清仓（硬路由）</span>
               <input type="checkbox" name="expiring_today_first"></div>
-            <div class="hint" style="margin-top:-2px">开启后若存在今日到期积分，所有请求优先打到今日到期批次最早的账号，该账号今日桶扣完后自动切下一个今日到期账号（单号在途满则溢出到下一个），今日全部烧完自动恢复普通路由。期间绕过会话粘性并忽略保留积分/积分保底（允许烧穿），禁用/暂停/冷却/模型规则/在途上限/当日积分预算仍生效；保存即热生效。</div>
+            <label class="fld" style="max-width:340px"><span class="lb">清仓窗口（含今天）</span>
+              <select name="expiring_first_days">
+                <option value="1">仅今日（1 天，默认）</option>
+                <option value="2">今日 + 明日（2 天）</option>
+                <option value="3">今日起 3 天</option>
+                <option value="4">今日起 4 天</option>
+                <option value="5">今日起 5 天</option>
+                <option value="6">今日起 6 天</option>
+                <option value="7">今日起 7 天</option>
+              </select>
+              <span class="hint">窗口内的到期批次参与硬路由，仅在开关开启时生效；保存即热生效</span>
+            </label>
+            <div class="hint" style="margin-top:-2px">开启后若窗口内存在到期积分，所有请求优先打到窗口内到期批次最早的账号，该账号窗口桶扣完后自动切下一个窗口内到期账号（单号在途满则溢出到下一个），窗口内全部烧完自动恢复普通路由。期间绕过会话粘性并忽略保留积分/积分保底（允许烧穿），禁用/暂停/冷却/模型规则/在途上限/当日积分预算仍生效；保存即热生效。</div>
           </div>
         </div>
 
