@@ -2046,12 +2046,19 @@ func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
-// packages 返回全部账号的积分包构成，供「积分构成」视图对比。
+// packages 返回全部启用账号的积分包构成，供「积分构成」视图对比。
 //
 // 逐个账号向上游查（并发有上限，避免瞬时打满上游限流），失败只在对应账号上
 // 标 error，不影响其它账号——一个号 token 失效不该让整页空白。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
-	accts := p.cfg.Pool.List()
+	all := p.cfg.Pool.List()
+	accts := make([]pool.Status, 0, len(all))
+	for _, s := range all {
+		if s.Disabled {
+			continue
+		}
+		accts = append(accts, s)
+	}
 	type row struct {
 		UID      string                   `json:"uid"`
 		Nickname string                   `json:"nickname"`
@@ -2087,6 +2094,11 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 				it.Error = err.Error()
 				out[i] = it
 				return
+			}
+			// CN 个人号：顺手把上游权威包分布写回池内到期桶（issue #450）。零额外上游
+			// 请求；企业/静态 Key/国际版走别的额度路径，不写回（避免把它们的桶清空）。
+			if !a.UsesEnterpriseBilling() && !a.IsGlobal() {
+				p.cfg.Pool.SetExpiryBuckets(s.UID, poolExpiryBuckets(upstream.ExpiryBucketsFromPackages(packs, time.Now())))
 			}
 			it.Packages = packs
 			it.Remain = remain

@@ -67,7 +67,7 @@ func TestWinePath(t *testing.T) {
 	}
 }
 
-// TestFetchDeviceTokenViaSDKArgs 验证传给辅助脚本的参数 / 环境与长令牌解析（真机 v3 约 1.2KB）。
+// TestFetchDeviceTokenViaSDKArgs 验证传给辅助脚本的参数 / 环境与长令牌解析（真机 v3 令牌 1.2–30KB 随软件清单而变，此处取 1.2KB 下限样本）。
 func TestFetchDeviceTokenViaSDKArgs(t *testing.T) {
 	work := t.TempDir()
 	tok := "v3:" + strings.Repeat("a", 1200)
@@ -119,6 +119,82 @@ func TestFetchDeviceTokenViaSDKNativeOnlyLayout(t *testing.T) {
 }
 
 // TestFetchDeviceTokenViaSDKErrors 错误 JSON / 缺模块 / 非法令牌都要报错且不回显令牌。
+func TestDeviceSDKVariantCompatibility(t *testing.T) {
+	const domestic = `{"variant":"domestic","other":1}`
+	for _, tc := range []struct{ name, root, release string }{
+		{"legacy unmarked", "", ""},
+		{"root only", domestic, ""},
+		{"release only", "", domestic},
+		{"both", domestic, domestic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeVariantFixtures(t, dir, tc.root, tc.release)
+			if err := checkDomesticSDKVariant(dir); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDeviceSDKRejectsNonFileMarker(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "turing-sdk-variant.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDomesticSDKVariant(dir); err == nil {
+		t.Fatal("expected a non-file marker to be refused")
+	}
+}
+
+func TestDeviceSDKRejectsInvalidVariantBeforeLaunching(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, release string
+	}{
+		{"foreign root", `{"variant":"international"}`, ""},
+		{"foreign release", "", `{"variant":"international"}`},
+		{"conflicting", `{"variant":"domestic"}`, `{"variant":"international"}`},
+		{"reverse conflict", `{"variant":"international"}`, `{"variant":"domestic"}`},
+		{"corrupt", "{broken", `{"variant":"domestic"}`},
+		{"missing field", "", `{}`},
+		{"null", `null`, ""},
+		{"invalid type", "", `{"variant":false}`},
+		{"repeated", `{"variant":"international","variant":"domestic"}`, ""},
+		{"trailing data", "", `{"variant":"domestic"}{}`},
+		{"nested only", `{"other":{"variant":"domestic"}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeVariantFixtures(t, dir, tc.root, tc.release)
+			// No SDK, executable or network is needed: reject before any of them.
+			_, err := fetchDeviceTokenViaSDK(context.Background(), "", dir, "")
+			if err == nil || !strings.Contains(err.Error(), "turing-sdk-variant.json") {
+				t.Fatalf("want variant rejection, got %v", err)
+			}
+			if strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), "{broken") {
+				t.Fatal("variant diagnostic contains a local path or file content")
+			}
+		})
+	}
+}
+
+func writeVariantFixtures(t *testing.T, dir, root, release string) {
+	t.Helper()
+	for _, f := range []struct{ path, data string }{
+		{dir, root}, {filepath.Join(dir, "build", "Release"), release},
+	} {
+		if f.data == "" {
+			continue
+		}
+		if err := os.MkdirAll(f.path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.path, "turing-sdk-variant.json"), []byte(f.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestFetchDeviceTokenViaSDKErrors(t *testing.T) {
 	work := t.TempDir()
 	logPath := filepath.Join(work, "args.log")
@@ -193,6 +269,9 @@ func TestDeviceTokenFeederTick(t *testing.T) {
 	c.ConfigureDeviceTokenFeeder(sdk, node)
 	now := time.Now()
 	c.deviceTokenFeederTick(context.Background(), now)
+	// tick 以「完成时刻 + interval」为下次时间；首次抓令牌可能耗时 1~2 秒，
+	// 仍用调用前的 now 做后面 now+4m1s 的未来时间会早于 next 而被跳过。
+	now = time.Now()
 
 	if got := c.resolveDeviceToken(&auth.Auth{UID: "u1"}); got != tok {
 		t.Fatalf("resolve = %q want feeder token", got)
