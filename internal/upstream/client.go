@@ -1776,7 +1776,7 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 		if !force || rotated {
 			c.refreshMu.Unlock()
 			log.Printf("refresh %s: reuse result within %s", logfmt.Label(a.UID, a.Nickname), refreshGrace)
-			return c.applyRefresh(a, r, atBefore, rtSnapshot)
+			return c.applyRefresh(a, r, atBefore, rtSnapshot, epochBefore)
 		}
 	}
 	call := &refreshCall{done: make(chan struct{})}
@@ -1807,7 +1807,7 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 
 	res := c.doRefresh(a, rtSnapshot)
 	// 先写回共享账号，再移除在途记录并唤醒等待者。写回期间不持有 refreshMu。
-	err := c.applyRefresh(a, res, atBefore, rtSnapshot)
+	err := c.applyRefresh(a, res, atBefore, rtSnapshot, epochBefore)
 	finish(res)
 	return err
 }

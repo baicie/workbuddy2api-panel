@@ -881,6 +881,7 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 // 把已失效的认证禁用纠正回来，否则重启后账号永久卡在「需重新登登录」。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
+		p.reconcileCredEpochLocked(e, a)
 		e.a = a                        // 保留 credits/cooling 状态
 		p.recomputeEntryRulesLocked(e) // 换凭证可能换域：规则集合按 realm 展开，必须跟着重算
 		return
