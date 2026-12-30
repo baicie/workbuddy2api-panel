@@ -269,6 +269,9 @@ func TestDeviceTokenFeederTick(t *testing.T) {
 	c.ConfigureDeviceTokenFeeder(sdk, node)
 	now := time.Now()
 	c.deviceTokenFeederTick(context.Background(), now)
+	// tick 以「完成时刻 + interval」为下次时间；首次抓令牌可能耗时 1~2 秒，
+	// 仍用调用前的 now 做后面 now+4m1s 的未来时间会早于 next 而被跳过。
+	now = time.Now()
 
 	if got := c.resolveDeviceToken(&auth.Auth{UID: "u1"}); got != tok {
 		t.Fatalf("resolve = %q want feeder token", got)
