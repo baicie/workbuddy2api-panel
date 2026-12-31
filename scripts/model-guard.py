@@ -104,6 +104,12 @@ def survey(models, upstream_of):
 def main():
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
+    # 渠道被停用（status != 1）时不要动它的 abilities：这是人工停用，
+    # 按面板可服务数「恢复」会把人工停用又顶回去（20261231 现场）。
+    channel = db.execute("select status from channels where id = ?", (CHANNEL_ID,)).fetchone()
+    if channel is None or channel[0] != 1:
+        log("渠道 #%s 已停用（status=%s），跳过" % (CHANNEL_ID, channel[0] if channel else "missing"))
+        return
     rows = db.execute(
         """select model, enabled from abilities
            where channel_id = ? and "group" = 'default'""", (CHANNEL_ID,)).fetchall()
